@@ -25,6 +25,7 @@ mcp = FastMCP(
 mcp.tool()(core.get_quotes)
 mcp.tool()(core.get_option_chain)
 mcp.tool()(core.get_account_positions)
+mcp.tool()(core.get_technicals)
 
 
 class KeyCheck(BaseHTTPMiddleware):

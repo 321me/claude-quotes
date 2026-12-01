@@ -265,3 +265,29 @@ async def get_account_positions() -> dict:
             ],
         })
     return {"fetched_at": now_utc(), "source": "tastytrade", "accounts": out}
+
+
+async def get_technicals(symbol: str) -> dict:
+    """Chart read for one US stock/ETF from tastytrade data: about a year of daily
+    candles (regular hours) plus the live quote, with the 5/20/50/100/200-day simple
+    moving averages, % distance from them, RSI (14 and 9), MACD (12/26/9) with the
+    histogram direction, ATR 14 (typical daily range), ADX 14 with +DI/-DI (trend
+    strength and direction), the last session's move measured in ATRs (a chasing
+    check), volume vs its 50-day average, 20/50-day and 52-week highs and lows
+    (support/resistance), and the last 10 daily bars. Use it to judge whether to buy
+    now or wait, and where to put a limit order."""
+    from technicals import compute, fetch_candles
+    sym = symbol.strip().upper()
+    t = tasty()
+    candles = await fetch_candles(t, sym, "1d", days=420)
+    if len(candles) < 30:
+        return {"symbol": sym, "error": f"Only {len(candles)} daily candles came back; not enough to analyse."}
+    q = await get_quotes([sym])
+    return {
+        "symbol": sym,
+        "fetched_at": now_utc(),
+        "source": "tastytrade (daily candles, regular trading hours)",
+        "live_quote": (q.get("quotes") or [None])[0],
+        "note": "Indicators use completed daily bars plus today's bar if the market is open (today's bar is partial).",
+        "technicals": compute(candles),
+    }
