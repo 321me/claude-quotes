@@ -26,6 +26,7 @@ mcp.tool()(core.get_quotes)
 mcp.tool()(core.get_option_chain)
 mcp.tool()(core.get_account_positions)
 mcp.tool()(core.get_technicals)
+mcp.tool()(core.get_events)
 
 
 class KeyCheck(BaseHTTPMiddleware):
