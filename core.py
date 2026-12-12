@@ -1,8 +1,9 @@
 """Core tastytrade logic for Claude quotes (no web server). A small READ-ONLY bridge from Claude to tastytrade.
 
-It holds a read-only tastytrade login (OAuth refresh token) and answers three
+It holds a read-only tastytrade login (OAuth refresh token) and answers these
 questions for Claude: live stock/ETF quotes, an option chain with live prices,
-and the account's positions and cash. It has no code that places, changes or
+the account's positions and cash, a chart read (technicals), and upcoming
+earnings and dividend dates. It has no code that places, changes or
 cancels orders, and the tastytrade token itself only carries the "read" scope.
 
 Settings (environment variables on the host):
@@ -15,8 +16,9 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -290,4 +292,109 @@ async def get_technicals(symbol: str) -> dict:
         "live_quote": (q.get("quotes") or [None])[0],
         "note": "Indicators use completed daily bars plus today's bar if the market is open (today's bar is partial).",
         "technicals": compute(candles),
+    }
+
+
+NY = ZoneInfo("America/New_York")
+
+
+def _day(v: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+def _days_until(d: date | None, today: date) -> int | None:
+    return (d - today).days if d else None
+
+
+def _when(d: date | None, today: date, expiry: date | None) -> dict:
+    """Date, days from today, whether it is still ahead, and (if an expiry is given)
+    whether it falls on or before that expiry."""
+    out: dict[str, Any] = {"date": d.isoformat() if d else None, "days_until": _days_until(d, today),
+                           "upcoming": (d >= today) if d else None}
+    if expiry is not None:
+        out["on_or_before_expiry"] = (today <= d <= expiry) if d else None
+    return out
+
+
+async def _history(t: Tasty, path: str, start: date) -> list[dict]:
+    try:
+        data = await t.get(path, params={"start-date": start.isoformat()})
+    except RuntimeError:
+        return []
+    return data.get("items", []) if isinstance(data, dict) else []
+
+
+async def get_events(symbols: list[str], expiry: str | None = None, include_history: bool = True) -> dict:
+    """Upcoming earnings and dividend dates for US stocks/ETFs (e.g. ["AAPL","KO","SCHD"]),
+    from tastytrade market metrics. For each symbol: next earnings date, time of day
+    (BMO before open / AMC after close), whether the date is only estimated, and days
+    until it; the ex-dividend date, pay date, dividend per share, annual dividend and
+    yield. Pass expiry ("YYYY-MM-DD", an option expiry) to flag whether earnings or the
+    ex-dividend date fall on or before it (event risk for a short put; early-assignment
+    check for a covered call). With include_history, also the last ~4 dividends and
+    earnings report dates, so the usual cadence can be seen when the next date is not
+    yet announced. Dates are US/Eastern calendar days."""
+    syms = [s.strip().upper() for s in symbols if s and s.strip()][:50]
+    today = datetime.now(NY).date()
+    exp = _day(expiry)
+    if expiry and exp is None:
+        return {"error": f"expiry must be YYYY-MM-DD, got {expiry!r}"}
+    t = tasty()
+    data = await t.get("/market-metrics", params={"symbols": ",".join(syms)}) if syms else {}
+    by_sym = {str(m.get("symbol", "")).upper(): m for m in data.get("items", [])}
+
+    rows = []
+    for sym in syms:
+        m = by_sym.get(sym)
+        if m is None:
+            continue
+        e = m.get("earnings") or {}
+        e_day = _day(e.get("expected-report-date"))
+        ex_day = _day(m.get("dividend-ex-date"))
+        row: dict[str, Any] = {
+            "symbol": sym,
+            "earnings": {
+                **_when(e_day, today, exp),
+                "time_of_day": e.get("time-of-day"),
+                "estimated": e.get("estimated"),
+                "quarter_end": e.get("quarter-end-date"),
+                "consensus_eps": num(e.get("consensus-estimate")),
+                "last_actual_eps": num(e.get("actual-eps")),
+            },
+            "dividend": {
+                "ex_date": _when(ex_day, today, exp),
+                "pay_date": m.get("dividend-pay-date"),
+                "next_date": m.get("dividend-next-date"),
+                "amount_per_share": num(m.get("dividend-rate-per-share")),
+                "annual_per_share": num(m.get("annual-dividend-per-share")),
+                "yield": num(m.get("dividend-yield")),
+                "updated_at": m.get("dividend-updated-at"),
+            },
+        }
+        if include_history:
+            since = today - timedelta(days=400)
+            divs = await _history(t, f"/market-metrics/historic-corporate-events/dividends/{sym}", since)
+            earn = await _history(t, f"/market-metrics/historic-corporate-events/earnings-reports/{sym}", since)
+            row["dividend_history"] = sorted(
+                ({"ex_date": d.get("occurred-date"), "amount": num(d.get("amount"))} for d in divs),
+                key=lambda d: d["ex_date"] or "", reverse=True)[:4]
+            row["earnings_history"] = sorted(
+                ({"date": d.get("occurred-date"), "eps": num(d.get("eps"))} for d in earn),
+                key=lambda d: d["date"] or "", reverse=True)[:4]
+        rows.append(row)
+
+    found = {r["symbol"] for r in rows}
+    return {
+        "fetched_at": now_utc(),
+        "source": "tastytrade market metrics",
+        "today_us_eastern": today.isoformat(),
+        "expiry_checked": exp.isoformat() if exp else None,
+        "events": rows,
+        "not_found": [s for s in syms if s not in found],
+        "note": ("An ex-dividend date with upcoming=false is the last one, not the next; check "
+                 "dividend_history for the cadence. Earnings with estimated=true are not yet "
+                 "confirmed by the company."),
     }
